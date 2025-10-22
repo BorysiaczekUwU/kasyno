@@ -1,65 +1,66 @@
 <?php
-session_start();
 header('Content-Type: application/json');
-require_once '../config.php';
+require_once '../config.php'; // Zawiera już session_start() i połączenie $conn
 
+// Zabezpieczenie i weryfikacja danych wejściowych
 if (!isset($_SESSION['user_id'])) {
-    echo json_encode(['success' => false, 'message' => 'You must be logged in to play.']);
+    echo json_encode(['success' => false, 'message' => 'Musisz być zalogowany, aby grać.']);
     exit;
 }
-
 $user_id = $_SESSION['user_id'];
 $data = json_decode(file_get_contents('php://input'), true);
 $bet = isset($data['bet']) ? floatval($data['bet']) : 0;
 
 if ($bet <= 0) {
-    echo json_encode(['success' => false, 'message' => 'Invalid bet amount.']);
+    echo json_encode(['success' => false, 'message' => 'Nieprawidłowa kwota zakładu.']);
     exit;
 }
 
 try {
-    $pdo->beginTransaction();
+    $conn->begin_transaction();
 
-    $stmt = $pdo->prepare('SELECT balance FROM users WHERE id = ?');
-    $stmt->execute([$user_id]);
-    $user = $stmt->fetch();
+    // Pobranie i zablokowanie rekordu użytkownika
+    $stmt = $conn->prepare('SELECT balance FROM users WHERE id = ? FOR UPDATE');
+    $stmt->bind_param('i', $user_id);
+    $stmt->execute();
+    $result = $stmt->get_result();
+    $user = $result->fetch_assoc();
 
-    if ($user['balance'] < $bet) {
-        echo json_encode(['success' => false, 'message' => 'Insufficient balance.']);
-        $pdo->rollBack();
-        exit;
+    if (!$user || $user['balance'] < $bet) {
+        throw new Exception('Niewystarczające saldo.');
     }
 
+    // Odjęcie stawki
     $new_balance = $user['balance'] - $bet;
-    $stmt = $pdo->prepare('UPDATE users SET balance = ? WHERE id = ?');
-    $stmt->execute([$new_balance, $user_id]);
+    $stmt_update = $conn->prepare('UPDATE users SET balance = ? WHERE id = ?');
+    $stmt_update->bind_param('di', $new_balance, $user_id);
+    $stmt_update->execute();
 
-    $symbols = ['🍒', '🔔', ' BAR', '🍋', '🍊', '🍉'];
-    $reels = [
-        $symbols[array_rand($symbols)],
-        $symbols[array_rand($symbols)],
-        $symbols[array_rand($symbols)]
-    ];
+    // Logika gry
+    $symbols = ['🍒', '🔔', 'BAR', '🍋', '🍊', '🍉'];
+    $reels = [$symbols[array_rand($symbols)], $symbols[array_rand($symbols)], $symbols[array_rand($symbols)]];
 
     $winnings = 0;
     if ($reels[0] === $reels[1] && $reels[1] === $reels[2]) {
-        if ($reels[0] === '🍒') $winnings = $bet * 5;
-        elseif ($reels[0] === '🔔') $winnings = $bet * 10;
-        elseif ($reels[0] === ' BAR') $winnings = $bet * 20;
-        elseif ($reels[0] === '🍋') $winnings = $bet * 3;
-        elseif ($reels[0] === '🍊') $winnings = $bet * 3;
-        elseif ($reels[0] === '🍉') $winnings = $bet * 3;
+        $winnings = match ($reels[0]) {
+            '🍒' => $bet * 5,
+            '🔔' => $bet * 10,
+            'BAR' => $bet * 20,
+            '🍋', '🍊', '🍉' => $bet * 3,
+            default => 0,
+        };
     }
 
-    $message = 'You lost!';
+    $message = 'Przegrałeś!';
     if ($winnings > 0) {
         $new_balance += $winnings;
-        $stmt = $pdo->prepare('UPDATE users SET balance = ? WHERE id = ?');
-        $stmt->execute([$new_balance, $user_id]);
-        $message = "You won " . number_format($winnings, 2) . "!";
+        $stmt_win = $conn->prepare('UPDATE users SET balance = ? WHERE id = ?');
+        $stmt_win->bind_param('di', $new_balance, $user_id);
+        $stmt_win->execute();
+        $message = "Wygrałeś " . number_format($winnings, 2) . "!";
     }
 
-    $pdo->commit();
+    $conn->commit();
 
     echo json_encode([
         'success' => true,
@@ -69,6 +70,12 @@ try {
     ]);
 
 } catch (Exception $e) {
-    $pdo->rollBack();
-    echo json_encode(['success' => false, 'message' => 'An error occurred. Please try again.']);
+    $conn->rollback();
+    echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+} finally {
+    if (isset($stmt)) $stmt->close();
+    if (isset($stmt_update)) $stmt_update->close();
+    if (isset($stmt_win)) $stmt_win->close();
+    $conn->close();
 }
+?>
